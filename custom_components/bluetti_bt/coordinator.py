@@ -13,6 +13,20 @@ from .device_reader import DeviceReader, DeviceReaderConfig
 from .utils import mac_loggable
 from .types import FullDeviceConfig
 
+MAX_POLLING_BACKOFF_SECONDS = 15 * 60
+
+
+def polling_interval_after_failures(
+    base_interval: int,
+    consecutive_failures: int,
+) -> int:
+    if consecutive_failures == 0:
+        return base_interval
+    return min(
+        base_interval * (2**consecutive_failures),
+        MAX_POLLING_BACKOFF_SECONDS,
+    )
+
 
 class PollingCoordinator(DataUpdateCoordinator):
     """Polling coordinator."""
@@ -24,13 +38,16 @@ class PollingCoordinator(DataUpdateCoordinator):
         lock: asyncio.Lock,
     ):
         """Initialize coordinator."""
+        self.base_polling_interval = config.polling_interval
+        self.consecutive_failures = 0
+
         super().__init__(
             hass,
             logging.getLogger(
                 f"{__name__}.{mac_loggable(config.address).replace(':', '_')}"
             ),
             name="Bluetti polling coordinator",
-            update_interval=timedelta(seconds=config.polling_interval),
+            update_interval=timedelta(seconds=self.base_polling_interval),
         )
 
         self.config = config
@@ -86,4 +103,28 @@ class PollingCoordinator(DataUpdateCoordinator):
             self.last_update_success = False
             return None
 
-        return await self.reader.read()
+        data = await self.reader.read()
+
+        if data:
+            if self.consecutive_failures:
+                self.logger.info(
+                    "Polling recovered after %d failures",
+                    self.consecutive_failures,
+                )
+            self.consecutive_failures = 0
+        else:
+            self.consecutive_failures += 1
+
+        next_interval = polling_interval_after_failures(
+            self.base_polling_interval,
+            self.consecutive_failures,
+        )
+        self.update_interval = timedelta(seconds=next_interval)
+
+        if self.consecutive_failures == 1:
+            self.logger.warning(
+                "Polling failed; backing off to %d seconds",
+                next_interval,
+            )
+
+        return data

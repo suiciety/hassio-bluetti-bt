@@ -10,10 +10,12 @@ from bleak_retry_connector import (
     BleakClientWithServiceCache,
     establish_connection,
 )
+from cryptography.exceptions import InvalidSignature
 from bluetti_bt_lib import DeviceReader as BaseDeviceReader
 from bluetti_bt_lib import DeviceReaderConfig
 from bluetti_bt_lib.base_devices import BluettiDevice
-from bluetti_bt_lib.const import NOTIFY_UUID
+from bluetti_bt_lib.bluetooth.encryption import Message, MessageType
+from bluetti_bt_lib.const import NOTIFY_UUID, WRITE_UUID
 from bluetti_bt_lib.registers import ReadableRegisters
 
 try:
@@ -47,6 +49,13 @@ class DeviceReader(BaseDeviceReader):
         self.logger = logging.getLogger(
             f"{__name__}.{self.mac.replace(':', '_')}"
         )
+
+    def _reset_encryption_state(self) -> None:
+        self.encryption.reset()
+        self.encryption.unsecure_aes_key = None
+        self.encryption.unsecure_aes_iv = None
+        self.encrypted_buffer.clear()
+        self.notify_future = None
 
     async def read(
         self,
@@ -187,8 +196,7 @@ class DeviceReader(BaseDeviceReader):
                         )
                     self.client = None
 
-                self.encryption.reset()
-                self.encrypted_buffer.clear()
+                self._reset_encryption_state()
 
                 if (
                     read_failed
@@ -309,8 +317,7 @@ class DeviceReader(BaseDeviceReader):
                         )
                     self.client = None
 
-                self.encryption.reset()
-                self.encrypted_buffer.clear()
+                self._reset_encryption_state()
 
                 if (
                     write_failed
@@ -326,3 +333,124 @@ class DeviceReader(BaseDeviceReader):
                         )
 
         return write_succeeded
+
+    async def _notification_handler(self, _: int, data: bytearray):
+        self.logger.debug("Got new data (%d bytes)", len(data))
+
+        if self.config.use_encryption is True:
+            message = Message(data)
+
+            if message.is_pre_key_exchange:
+                message.verify_checksum()
+
+                if message.type == MessageType.CHALLENGE:
+                    challenge_response = self.encryption.msg_challenge(message)
+                    await self.client.write_gatt_char(
+                        WRITE_UUID,
+                        challenge_response,
+                    )
+                    return
+
+                if message.type == MessageType.CHALLENGE_ACCEPTED:
+                    self.logger.debug("Challenge accepted")
+                    return
+
+                return
+
+            if self.encryption.unsecure_aes_key is None:
+                self.logger.error(
+                    "Received encrypted message before key initialization"
+                )
+                return
+
+            self.encrypted_buffer.extend(data)
+            expected_len = self._calculate_expected_encrypted_length(
+                self.encrypted_buffer
+            )
+
+            if expected_len is None:
+                return
+
+            if len(self.encrypted_buffer) < expected_len:
+                self.logger.debug(
+                    "Buffering fragment: %d/%d bytes",
+                    len(self.encrypted_buffer),
+                    expected_len,
+                )
+                return
+
+            complete_message = bytes(self.encrypted_buffer[:expected_len])
+
+            if len(self.encrypted_buffer) > expected_len:
+                self.encrypted_buffer = self.encrypted_buffer[expected_len:]
+            else:
+                self.encrypted_buffer.clear()
+
+            key, iv = self.encryption.getKeyIv()
+
+            try:
+                decrypted = Message(
+                    self.encryption.aes_decrypt(complete_message, key, iv)
+                )
+            except ValueError as err:
+                self.logger.error("Decryption failed: %s", err)
+                self.encrypted_buffer.clear()
+                return
+
+            if decrypted.is_pre_key_exchange:
+                decrypted.verify_checksum()
+
+                try:
+                    message_type = decrypted.type
+                except ValueError:
+                    self.logger.warning("Unknown key exchange message type")
+                    return
+
+                if message_type == MessageType.CHALLENGE:
+                    challenge_response = self.encryption.msg_challenge(decrypted)
+                    if challenge_response is not None:
+                        await self.client.write_gatt_char(
+                            WRITE_UUID,
+                            self.encryption.aes_encrypt(
+                                challenge_response,
+                                key,
+                                None,
+                            ),
+                        )
+                    return
+
+                if message_type == MessageType.CHALLENGE_ACCEPTED:
+                    self.logger.debug("Challenge accepted (encrypted)")
+                    return
+
+                if message_type == MessageType.PEER_PUBKEY:
+                    try:
+                        peer_pubkey_response = self.encryption.msg_peer_pubkey(
+                            decrypted
+                        )
+                    except InvalidSignature:
+                        self.logger.warning(
+                            "Peer pubkey signature rejected; resetting handshake"
+                        )
+                        self._reset_encryption_state()
+                        return
+                    await self.client.write_gatt_char(
+                        WRITE_UUID,
+                        peer_pubkey_response,
+                    )
+                    return
+
+                if message_type == MessageType.PUBKEY_ACCEPTED:
+                    self.encryption.msg_key_accepted(decrypted)
+                    return
+
+                return
+
+            data = decrypted.buffer
+
+        self.notify_response.extend(data)
+
+        if self.notify_future is None or self.notify_future.done():
+            return
+
+        self.notify_future.set_result(self.notify_response)

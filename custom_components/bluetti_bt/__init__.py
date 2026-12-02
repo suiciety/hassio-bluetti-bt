@@ -20,6 +20,7 @@ from .const import (
     MANUFACTURER,
 )
 from .types import FullDeviceConfig
+from .types.OptionalDeviceConfig import CONF_POLLING_INTERVAL
 
 from .el300_support import register_el300
 
@@ -38,7 +39,18 @@ PLATFORMS: List[Platform] = [
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Bluetti Powerstation from a config entry."""
 
-    config = FullDeviceConfig.from_dict(entry.data)
+    entry_data = dict(entry.data)
+    if (
+        entry_data.get("type") == "EL300"
+        and entry_data.get(CONF_POLLING_INTERVAL, 20) == 20
+    ):
+        entry_data[CONF_POLLING_INTERVAL] = 120
+        hass.config_entries.async_update_entry(
+            entry,
+            data=entry_data,
+        )
+
+    config = FullDeviceConfig.from_dict(entry_data)
 
     if config is None:
         logging.getLogger(__name__).error(

@@ -12,9 +12,11 @@ sys.modules.setdefault(
 
 from bleak.exc import BleakError
 from bluetti_bt_lib import FieldName, build_device
+from bluetti_bt_lib.bluetooth.encryption import KEX_MAGIC, hexsum
 
 import custom_components.bluetti_bt  # noqa: F401
 
+from custom_components.bluetti_bt.coordinator import polling_interval_after_failures
 from custom_components.bluetti_bt.device_reader import DeviceReader, DeviceReaderConfig
 from bluetti_bt_lib.registers import WriteableRegister
 
@@ -51,6 +53,20 @@ class EncryptedWriteClient:
         await self.callback(characteristic, bytearray(response))
 
 
+class WriteCapturingClient:
+    def __init__(self):
+        self.writes = []
+
+    async def write_gatt_char(self, _, data):
+        self.writes.append(bytes(data))
+
+
+def wrap_encrypted(encryption, body: bytes) -> bytes:
+    plaintext = KEX_MAGIC + body + hexsum(body, 2)
+    key, _ = encryption.getKeyIv()
+    return encryption.aes_encrypt(plaintext, key, None)
+
+
 class TestEL300Support(unittest.TestCase):
     def test_el300_is_registered(self):
         device = build_device("EL3002551110023321")
@@ -67,6 +83,13 @@ class TestEL300Support(unittest.TestCase):
         parameters = inspect.signature(DeviceReader).parameters
 
         self.assertIn("ble_device_callback", parameters)
+
+    def test_polling_failure_backoff(self):
+        self.assertEqual(polling_interval_after_failures(120, 0), 120)
+        self.assertEqual(polling_interval_after_failures(120, 1), 240)
+        self.assertEqual(polling_interval_after_failures(120, 2), 480)
+        self.assertEqual(polling_interval_after_failures(120, 3), 900)
+        self.assertEqual(polling_interval_after_failures(120, 10), 900)
 
 
 class TestConnectionRetries(unittest.IsolatedAsyncioTestCase):
@@ -102,6 +125,46 @@ class TestConnectionRetries(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(result)
         self.assertEqual(establish.await_args.kwargs["max_attempts"], 1)
+
+
+class TestEncryptedHandshakeRecovery(unittest.IsolatedAsyncioTestCase):
+    def build_reader(self):
+        reader = DeviceReader(
+            "00:11:22:33:44:55",
+            build_device("EL3002551110023321"),
+            asyncio.get_running_loop().create_future,
+            DeviceReaderConfig(timeout=5, use_encryption=True),
+        )
+        reader.client = WriteCapturingClient()
+        reader.encryption.unsecure_aes_key = bytes(16)
+        reader.encryption.unsecure_aes_iv = bytes(16)
+        reader.encryption.secure_aes_key = bytes(range(16))
+        return reader
+
+    async def test_challenge_inside_encrypted_channel_refreshes_iv(self):
+        reader = self.build_reader()
+        stale_iv = reader.encryption.unsecure_aes_iv
+        frame = wrap_encrypted(
+            reader.encryption,
+            bytes([1, 4, 9, 8, 7, 6]),
+        )
+
+        await reader._notification_handler(0, bytearray(frame))
+
+        self.assertNotEqual(reader.encryption.unsecure_aes_iv, stale_iv)
+        self.assertEqual(reader.notify_response, bytearray())
+        self.assertEqual(len(reader.client.writes), 1)
+
+    async def test_reset_clears_all_session_keys(self):
+        reader = self.build_reader()
+        reader.encryption.peer_pubkey = object()
+
+        reader._reset_encryption_state()
+
+        self.assertIsNone(reader.encryption.unsecure_aes_key)
+        self.assertIsNone(reader.encryption.unsecure_aes_iv)
+        self.assertIsNone(reader.encryption.secure_aes_key)
+        self.assertIsNone(reader.encryption.peer_pubkey)
 
 
 class TestEncryptedWrites(unittest.IsolatedAsyncioTestCase):
